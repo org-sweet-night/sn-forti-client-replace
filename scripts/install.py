@@ -98,7 +98,7 @@ def atomic_bytes(data, destination, mode):
             pass
 
 
-def check_app_path(path, owners):
+def check_app_path(path, owners, *, allow_missing=False):
     try:
         path.relative_to(APP_PATH)
     except ValueError:
@@ -110,7 +110,12 @@ def check_app_path(path, owners):
         if (not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode)
                 or parent.st_uid not in owners or parent.st_mode & 0o002):
             raise RuntimeError('unsafe application parent')
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                return
+            raise
         if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
                 or info.st_uid not in owners or info.st_mode & 0o022):
             raise RuntimeError('unsafe application bundle')

@@ -67,6 +67,22 @@ enum EnergyTests {
         drain { !app.statusRequestInFlight }
         precondition(callbacks.count == count + 1 && !app.statusRefreshPending)
 
+        let base = VPNHelperContract.installedBase
+        precondition(VPNHelperClient.hasInstalledComponents(exists: { _ in true }))
+        for path in [base + "/vpn-helper", base + "/setup.py", "/Library/LaunchDaemons/\(Brand.helperLabel).plist"] {
+            precondition(!VPNHelperClient.hasInstalledComponents(exists: { $0 != path }))
+        }
+        count = callbacks.count
+        app.refreshStatus()
+        callbacks[count](.success(.installationRequired))
+        drain { !app.statusRequestInFlight }
+        precondition(app.needsInstallation && !app.hasActiveConnection && app.connectButton.isEnabled)
+        precondition(app.connectButton.title == "安装 VPN 组件…" && !app.reauthButton.isEnabled)
+        app.refreshStatus()
+        callbacks[count + 1](.success(stopped))
+        drain { !app.statusRequestInFlight }
+        precondition(!app.needsInstallation && app.activeLabel.stringValue == "选择连接或新建 VPN 配置")
+
         precondition(App.pollInterval(status: connected, visible: true) == 60)
         precondition(App.pollInterval(status: connected, visible: false) == 300)
         let transitioning = StatusReply(state: .reconnecting, reachable: false, autostart: true,

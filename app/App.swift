@@ -18,13 +18,15 @@ struct ProfileStore: Codable, Equatable {
 }
 private struct LegacyProfile: Decodable { var name: String; var server: String; var port: Int; var username: String }
 
-enum VPNState: String { case connected, connecting, reconnecting, stopped, degraded, error }
+enum VPNState: String { case connected, connecting, reconnecting, stopped, degraded, error, installationRequired }
 struct StatusReply: Equatable {
     let state: VPNState
     let reachable: Bool
     let autostart: Bool
     let message: String
     let profileID: String?
+    static let installationRequired = StatusReply(state: .installationRequired, reachable: false, autostart: false,
+                                                  message: "请安装或修复完整 VPN 组件。", profileID: nil)
     var title: String {
         switch state {
         case .connected: return reachable ? "已连接" : "连接异常"
@@ -33,6 +35,7 @@ struct StatusReply: Equatable {
         case .stopped: return "已关闭"
         case .degraded: return "连接异常"
         case .error: return "状态不可用"
+        case .installationRequired: return "需要安装 VPN 组件"
         }
     }
     var color: NSColor {
@@ -40,7 +43,7 @@ struct StatusReply: Equatable {
         case .connected where reachable: return .systemGreen
         case .connecting, .reconnecting: return .systemOrange
         case .stopped: return .secondaryLabelColor
-        case .connected, .degraded, .error: return .systemRed
+        case .connected, .degraded, .error, .installationRequired: return .systemRed
         }
     }
     static func parse(_ data: Data) throws -> StatusReply {
@@ -55,7 +58,7 @@ struct StatusReply: Equatable {
 }
 
 enum AppError: LocalizedError {
-    case invalidReply, invalidProfile, invalidStore, failed(String), timeout
+    case invalidReply, invalidProfile, invalidStore, failed(String), timeout, installationRequired
     var errorDescription: String? {
         switch self {
         case .invalidReply: return "服务返回了无法识别的结果，请刷新后重试。"
@@ -63,6 +66,7 @@ enum AppError: LocalizedError {
         case .invalidStore: return "本地连接列表无效，未覆盖原配置。请检查配置文件。"
         case .failed(let message): return message
         case .timeout: return "操作超时，请刷新连接状态后重试。"
+        case .installationRequired: return StatusReply.installationRequired.message
         }
     }
 }
@@ -201,6 +205,7 @@ enum Service {
         }
     }
     static func status(_ done: @escaping (Result<StatusReply, Error>) -> Void) {
+        guard VPNHelperClient.hasInstalledComponents() else { done(.success(.installationRequired)); return }
         run([python, "-I", control, "status"], timeout: 6) { result in done(result.flatMap { data in Result { try StatusReply.parse(data) } }) }
     }
     static func action(_ operation: String, payload: [String: Any]?, done: @escaping (Result<String, Error>) -> Void) {
@@ -259,10 +264,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
     var editorError = NSTextField(labelWithString: ""), editingID: String?
 
     var selected: Profile? { ProfileStorage.selected(in: store) }
+    var needsInstallation: Bool { lastStatus?.state == .installationRequired }
     var isBusyConnection: Bool { busy }
     var hasActiveConnection: Bool { Self.canStop(status: lastStatus) }
     static func canStop(status: StatusReply?) -> Bool {
-        guard let status else { return false }
+        guard let status, status.state != .installationRequired else { return false }
         return status.state != .stopped || status.autostart || status.state == .error
     }
     var selectedIsActive: Bool { selected.map { Self.isActive($0.id, status: lastStatus) } ?? false }
@@ -271,6 +277,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         return status.profileID == id
     }
     static func actionTitle(selectedID: String?, status: StatusReply?) -> String {
+        if status?.state == .installationRequired { return "安装 VPN 组件…" }
         if let selectedID, isActive(selectedID, status: status) { return "断开" }
         if let status, status.state != .stopped || status.autostart { return status.profileID == nil ? "断开当前连接" : "切换并连接" }
         return "连接"
@@ -280,7 +287,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         return status.state == .stopped || (status.state == .error && status.profileID != nil)
     }
     func connectOnOpen(status: StatusReply) {
-        guard launchConnectionPending, !busy else { return }
+        guard launchConnectionPending, !busy, !needsInstallation else { return }
         launchConnectionPending = false
         if Self.shouldConnectOnOpen(enabled: autoConnectOnOpen, selectedID: selected?.id, status: status) { connectSelected() }
     }
@@ -310,6 +317,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
             catch { store = ProfileStore(); storeError = error }
             autoConnectOnOpen = UserDefaults.standard.bool(forKey: Self.autoConnectKey)
             launchConnectionPending = autoConnectOnOpen && !store.profiles.isEmpty && storeError == nil
+            if !VPNHelperClient.hasInstalledComponents() { lastStatus = .installationRequired }
         }
         if preview, let i = args.firstIndex(of: "--preview-appearance"), i + 1 < args.count {
             previewAppearance = Self.previewAppearance(named: args[i + 1])
@@ -348,14 +356,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
             }
             return
         }
-        if !preview, storeError == nil, store.profiles.isEmpty { presentWelcome() }
+        if !preview, !needsInstallation, storeError == nil, store.profiles.isEmpty { presentWelcome() }
         if let storeError { alert("连接列表无法读取，原文件已保留。\n\(storeError.localizedDescription)") }
         if !preview { UpdateCoordinator.shared.check(manually: false) }
         scheduleStatusRefresh()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showWindow(); launchConnectionPending = autoConnectOnOpen && !store.profiles.isEmpty && storeError == nil; refreshStatus()
-        if !preview, storeError == nil, store.profiles.isEmpty, window.attachedSheet == nil { presentWelcome() }
+        if !preview, !needsInstallation, storeError == nil, store.profiles.isEmpty, window.attachedSheet == nil { presentWelcome() }
         return true
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -456,8 +464,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
     }
     func updateDetails() {
         guard let selected else {
-            connectionTitle.stringValue = "远程访问"; activeLabel.stringValue = storeError == nil ? "选择连接或新建 VPN 配置" : "本地配置文件无效"
-            statusDot.color = storeError == nil ? .secondaryLabelColor : .systemRed
+            connectionTitle.stringValue = "远程访问"; updateActiveBanner()
             detailRows.setViews([], in: .top); updateControls(); return
         }
         connectionTitle.stringValue = selected.name
@@ -471,6 +478,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         if hasActiveConnection {
             let activeName = store.profiles.first(where: { $0.id == lastStatus?.profileID })?.name ?? (lastStatus?.profileID == nil ? "配置未知" : "其他配置")
             activeLabel.stringValue = "当前连接：\(activeName)  ·  \(title)"
+        } else if selected == nil && !needsInstallation {
+            activeLabel.stringValue = storeError == nil ? "选择连接或新建 VPN 配置" : "本地配置文件无效"
+            statusDot.color = storeError == nil ? .secondaryLabelColor : .systemRed
         } else { activeLabel.stringValue = lastStatus?.title ?? "状态未知" }
     }
     func updateControls() {
@@ -478,13 +488,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         let title = Self.actionTitle(selectedID: selected?.id, status: lastStatus)
         let buttonTitle = busy ? "正在处理 VPN 操作…" : title
         connectButton.title = buttonTitle
-        connectButton.isEnabled = canMutate && selected != nil && (!title.hasPrefix("断开") || hasActiveConnection)
-        reauthButton.isEnabled = canMutate && selected != nil
+        connectButton.isEnabled = needsInstallation ? !busy : canMutate && selected != nil && (!title.hasPrefix("断开") || hasActiveConnection)
+        reauthButton.isEnabled = canMutate && selected != nil && !needsInstallation
+        detailMessage.stringValue = needsInstallation ? "修复后可继续使用原有连接配置。" : ""
         editButton.isEnabled = canMutate && selected != nil && !selectedIsActive
         createButton.isEnabled = canMutate
         moreButton.isEnabled = canMutate && selected != nil
-        connectMenuItem?.isEnabled = canMutate && selected != nil && !title.hasPrefix("断开")
-        connectMenuItem?.title = selected.map { "连接：\($0.name)" } ?? "连接当前配置"
+        connectMenuItem?.isEnabled = needsInstallation ? !busy : canMutate && selected != nil && !title.hasPrefix("断开")
+        connectMenuItem?.title = needsInstallation ? title : (selected.map { "连接：\($0.name)" } ?? "连接当前配置")
         disconnectMenuItem?.isEnabled = !busy && hasActiveConnection
         let activeName = store.profiles.first(where: { $0.id == lastStatus?.profileID })?.name
         disconnectMenuItem?.title = activeName.map { "断开当前连接：\($0)" } ?? "断开当前连接"
@@ -767,7 +778,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
                     let candidate = try ProfileStorage.remove(profile.id, from: self.store)
                     try self.commit(candidate)
                 } catch { self.alert("服务端已移除此配置，但本地列表尚未同步；可重试以完成同步。\n\(error.localizedDescription)") }
-            case .failure(let error): self.alert(error.localizedDescription)
+            case .failure(let error): self.alertActionError(error)
             }
             self.refreshStatus(force: true); self.updateControls(); self.updateStatusAccessibility()
         } }
@@ -779,6 +790,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
     @objc func connectSelected() { connectSelected(reauth: false) }
     @objc func connectMenuAction() { connectSelected(reauth: false) }
     func connectSelected(reauth: Bool) {
+        if needsInstallation { showInstallationHelp(); return }
         guard let profile = selected, !busy, storeError == nil else { return }
         if preview {
             lastStatus = StatusReply(state: .connected, reachable: true, autostart: true, message: "预览：连接状态", profileID: profile.id)
@@ -789,7 +801,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         if reauth { payload["reauth"] = true }
         Service.action("connect-profile", payload: payload) { [weak self] result in DispatchQueue.main.async {
             guard let self else { return }; self.busy = false; self.operationMessage = ""
-            if case .failure(let error) = result { self.alert(error.localizedDescription) }
+            if case .failure(let error) = result { self.alertActionError(error) }
             self.refreshStatus(force: true); self.updateControls(); self.updateStatusAccessibility()
         } }
     }
@@ -803,13 +815,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         busy = true; statusGeneration += 1; operationMessage = "正在断开 VPN…"; updateControls(); updateStatusAccessibility()
         Service.action("stop", payload: nil) { [weak self] result in DispatchQueue.main.async {
             guard let self else { return }; self.busy = false; self.operationMessage = ""
-            if case .failure(let error) = result { self.alert(error.localizedDescription) }
+            if case .failure(let error) = result { self.alertActionError(error) }
             self.refreshStatus(force: true); self.updateControls(); self.updateStatusAccessibility()
         } }
     }
     func alert(_ message: String) {
         let alert = NSAlert(); alert.messageText = Brand.displayName; alert.informativeText = message; alert.alertStyle = .warning
         if let window, window.isVisible { alert.beginSheetModal(for: window) } else { showWindow(); alert.beginSheetModal(for: window) }
+    }
+    private func alertActionError(_ error: Error) {
+        if case .installationRequired? = error as? AppError { showInstallationHelp() }
+        else { alert(error.localizedDescription) }
+    }
+    private func showInstallationHelp() {
+        guard !preview, let window, window.attachedSheet == nil else { return }
+        showWindow()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "安装或修复 VPN 组件"
+        alert.informativeText = "请下载并解压完整 ZIP 安装包。首次安装请运行 Install.command。修复已有安装时，请先断开仍在运行的 VPN 并退出 App，再运行 Update.command。安装完成后重新打开 App。"
+        if let url = UpdateConfiguration.releasePage(in: Bundle.main.infoDictionary ?? [:]) {
+            alert.addButton(withTitle: "获取安装包")
+            alert.addButton(withTitle: "稍后")
+            alert.beginSheetModal(for: window) { response in
+                if response == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+            }
+        } else {
+            alert.addButton(withTitle: "好")
+            alert.beginSheetModal(for: window)
+        }
     }
     @objc func openWindow() { showWindow() }
     @objc func quit() { NSApp.terminate(nil) }
@@ -829,6 +863,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         return ProfileStore(selectedId: a.id, profiles: [a, b, c])
     }
     static func previewStatus(_ scenario: String) -> StatusReply {
+        if scenario == "installation" { return .installationRequired }
         if scenario == "connected" { return StatusReply(state: .connected, reachable: true, autostart: true, message: "VPN 已连接，内网可达", profileID: "22222222-2222-4222-8222-222222222222") }
         return StatusReply(state: .stopped, reachable: false, autostart: false, message: "当前未连接", profileID: nil)
     }

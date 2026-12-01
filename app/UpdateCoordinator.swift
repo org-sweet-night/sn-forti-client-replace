@@ -24,10 +24,17 @@ enum UpdateConfiguration {
         return parts[3] == "download" || (parts.count == 6 && parts[3] == "latest" && parts[4] == "download")
     }
 
+    static func releasePage(in info: [String: Any]) -> URL? {
+        guard isValid(info), let feed = info["SUFeedURL"] as? String, let source = URL(string: feed) else { return nil }
+        let repository = source.pathComponents.dropFirst().prefix(2).joined(separator: "/")
+        return URL(string: "https://github.com")?.appendingPathComponent(repository + "/releases")
+    }
+
     static func selfTest() {
         let key = Data(repeating: 1, count: 32).base64EncodedString()
         let valid: [String: Any] = ["SUFeedURL": "https://github.com/example/vpn/releases/download/updates/appcast.xml", "SUPublicEDKey": key]
         precondition(isValid(valid))
+        precondition(releasePage(in: valid)?.absoluteString == "https://github.com/example/vpn/releases")
         var latest = valid; latest["SUFeedURL"] = "https://github.com/example/vpn/releases/latest/download/appcast.xml"
         precondition(isValid(latest))
         let feed = latest["SUFeedURL"] as? String

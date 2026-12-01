@@ -99,11 +99,12 @@ def installed_map():
     runtime = install.TARGET / 'runtime'
     if runtime.exists() or runtime.is_symlink():
         install.safe_installed(runtime)
-    for name, path in tree_files(runtime, {0}).items():
-        result['runtime/runtime/' + name] = path
-    install.check_app_path(APP, {0, SOURCE_UID})
-    for name, path in tree_files(APP, {0, SOURCE_UID}).items():
-        result['app/' + name] = path
+        for name, path in tree_files(runtime, {0}).items():
+            result['runtime/runtime/' + name] = path
+    install.check_app_path(APP, {0, SOURCE_UID}, allow_missing=True)
+    if APP.exists():
+        for name, path in tree_files(APP, {0, SOURCE_UID}).items():
+            result['app/' + name] = path
     return result
 
 

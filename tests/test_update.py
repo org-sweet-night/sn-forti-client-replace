@@ -182,6 +182,24 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertFalse((self.target / 'app-upgrade-backup').exists())
         self.assertTrue((self.target / 'update-manifest.json').is_file())
 
+    def test_apply_repairs_partial_installation_with_missing_app(self):
+        self._apply_patches()
+        settings = self.target / 'settings.json'
+        settings.write_text('{"profile_id":"primary"}')
+        (self.app / 'Contents/bin').unlink()
+        (self.app / 'Contents').rmdir()
+        self.app.rmdir()
+        (self.target / 'setup.py').unlink()
+        (self.target / 'runtime/openconnect').unlink()
+        (self.target / 'runtime').rmdir()
+        self.assertFalse(self.helper.exists())
+        with patch('sys.stdout'):
+            self.assertFalse(update.check(501))
+            update.apply(501)
+            self.assertTrue(update.check(501))
+        self.assertEqual(settings.read_text(), '{"profile_id":"primary"}')
+        self.assertFalse(update.transaction_path().exists())
+
     def test_verified_install_passes_audit_and_manifest_detects_metadata_drift(self):
         self._apply_patches()
         update.apply(501)

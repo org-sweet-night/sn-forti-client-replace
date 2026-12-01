@@ -1,6 +1,15 @@
 import Foundation
 
 enum VPNHelperClient {
+    static func hasInstalledComponents(exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> Bool {
+        let base = VPNHelperContract.installedBase
+        let runtimeFiles = [VPNHelperContract.helperFile, "helper-policy.plist", "control.py", "connect.py", "setup.py",
+                            "vpnc-script", "vpn-keychain", "vpn-profile-keychain", "runtime/openconnect", "local.vpn.autoconnect.plist"]
+        return exists(Brand.installPath + "/Contents/MacOS/" + Brand.appName)
+            && exists("/Library/LaunchDaemons/\(Brand.helperLabel).plist")
+            && runtimeFiles.allSatisfy { exists(base + "/" + $0) }
+    }
+
     static func validRequirement(_ value: String) -> Bool {
         value.range(of: #"\Aidentifier ""# + NSRegularExpression.escapedPattern(for: Brand.helperLabel) + #"" and cdhash H"[0-9a-fA-F]{40}"\z"#,
                     options: .regularExpression) != nil
@@ -10,9 +19,9 @@ enum VPNHelperClient {
         guard VPNHelperContract.validRequest(operation, payload: payload) else {
             completion(.failure(AppError.failed("VPN 操作参数无效。"))); return
         }
-        guard let url = Bundle.main.url(forResource: "helper-requirement", withExtension: "txt"),
+        guard hasInstalledComponents(), let url = Bundle.main.url(forResource: "helper-requirement", withExtension: "txt"),
               let requirement = try? String(contentsOf: url, encoding: .utf8), validRequirement(requirement) else {
-            completion(.failure(AppError.failed("VPN 助手版本无效，请重新安装新版 App 和助手。"))); return
+            completion(.failure(AppError.installationRequired)); return
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let connection = NSXPCConnection(machServiceName: VPNHelperContract.serviceName, options: .privileged)
@@ -27,7 +36,7 @@ enum VPNHelperClient {
                 lock.unlock()
                 if first { completed.signal() }
             }
-            let unavailable = AppError.failed("无法连接 VPN 助手，请确认 App 与助手已一同安装更新。")
+            let unavailable = AppError.installationRequired
             connection.invalidationHandler = { finish(.failure(unavailable)) }
             connection.interruptionHandler = { finish(.failure(unavailable)) }
             connection.resume()
