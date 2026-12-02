@@ -121,14 +121,24 @@ def install(archive):
         with tempfile.TemporaryDirectory(prefix=BRAND.temporary_prefix + '-sparkle-', dir=TMPDIR) as temporary:
             release = validate_release(archive, Path(temporary) / 'release', uid)
             updater = release / 'scripts/update.py'
+            apply = updater
             if transaction_exists():
                 raise RuntimeError('unfinished update transaction')
+            maintenance = release / 'scripts/reauthorize-update.py'
+            if maintenance.is_file():
+                safe_root_path(maintenance, allow_sticky=True)
+                safe_root_path(release / 'tools/authorization-tool', allow_sticky=True)
+                consent = run(user_command(uid, '/usr/bin/python3', '-IB', maintenance, '--consent', uid))
+                if consent.returncode == 0:
+                    apply = maintenance
+                elif consent.returncode != 3:
+                    raise RuntimeError('VPN credential migration was not approved')
             was_active = status(uid, control)
             if was_active:
                 if not control_action(uid, control, 'stop'):
                     raise RuntimeError('could not stop VPN for update')
-            for argument in ('--apply', '--check'):
-                result = run(user_command(uid, '/usr/bin/python3', '-IB', updater, argument, uid))
+            for entrypoint, argument in ((apply, '--apply'), (updater, '--check')):
+                result = run(user_command(uid, '/usr/bin/python3', '-IB', entrypoint, argument, uid))
                 if result.returncode:
                     raise RuntimeError('managed update ' + ('failed' if argument == '--apply' else 'verification failed'))
                 if transaction_exists():

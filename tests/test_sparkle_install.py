@@ -21,7 +21,7 @@ spec.loader.exec_module(sparkle)
 
 
 class SparkleInstallTests(unittest.TestCase):
-    def run_install(self, results=(), transaction=(), active=True):
+    def run_install(self, results=(), transaction=(), active=True, maintenance=False):
         calls = []
         queue = list(results)
         transactions = list(transaction)
@@ -41,6 +41,10 @@ class SparkleInstallTests(unittest.TestCase):
                 patch.object(sparkle, 'status', return_value=active), \
                 patch.object(sparkle, 'run', side_effect=fake_run), \
                 patch.object(sparkle, 'transaction_exists', side_effect=lambda: transactions.pop(0) if transactions else False):
+            if maintenance:
+                script = Path(temporary) / 'release/scripts/reauthorize-update.py'
+                script.parent.mkdir(parents=True)
+                script.touch()
             result = sparkle.install(Path(temporary) / 'release.zip')
         return result, calls
 
@@ -265,6 +269,23 @@ class SparkleInstallTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertFalse(any(any(word in ('configure', 'connect-profile', 'forget-profile') for word in call)
                              for call in calls))
+
+    def test_migration_consent_occurs_before_stopping_the_vpn(self):
+        result, calls = self.run_install(maintenance=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(calls[0][-2:], ['--consent', '501'])
+        self.assertEqual(calls[1][-1], 'stop')
+        self.assertEqual(Path(calls[2][-3]).name, 'reauthorize-update.py')
+        self.assertEqual(Path(calls[3][-3]).name, 'update.py')
+        self.assertEqual(calls[4][-1], 'start')
+
+        result, calls = self.run_install([subprocess.CompletedProcess([], 1)], maintenance=True)
+        self.assertNotEqual(result, 0)
+        self.assertEqual(len(calls), 1)
+
+        result, calls = self.run_install([subprocess.CompletedProcess([], 3)], maintenance=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(Path(calls[2][-3]).name, 'update.py')
 
 
 if __name__ == '__main__':

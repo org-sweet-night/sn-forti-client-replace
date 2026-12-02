@@ -44,11 +44,19 @@ for name in install.py update.py branding.py; do
   cp "$ROOT/scripts/$name" "$STAGE/scripts/$name"
 done
 UPDATER=update.py
+EXTRA=
 if [[ "$REAUTHORIZE" == 1 ]]; then
   mkdir "$STAGE/tools"
   cp "$MAINTENANCE_ROOT/scripts/reauthorize-update.py" "$STAGE/scripts/reauthorize-update.py"
   cp "$MAINTENANCE_ROOT/dist/vpn-keychain-authorization" "$STAGE/tools/authorization-tool"
   UPDATER=reauthorize-update.py
+  if [[ "$RESTORE" == 1 ]]; then EXTRA=--restore-connection; fi
+elif [[ "$MODE" == --apply && -f "$ROOT/RELEASE.json" && -f "$ROOT/tools/authorization-tool" ]]; then
+  mkdir "$STAGE/tools"
+  cp "$ROOT/scripts/reauthorize-update.py" "$STAGE/scripts/reauthorize-update.py"
+  cp "$ROOT/tools/authorization-tool" "$STAGE/tools/authorization-tool"
+  UPDATER=reauthorize-update.py
+  EXTRA=--prompt
 fi
 if [[ "$MODE" != --recover && "$MODE" != --cleanup ]]; then
   for name in control.py connect.py setup.py vpnc-script; do
@@ -57,12 +65,14 @@ if [[ "$MODE" != --recover && "$MODE" != --cleanup ]]; then
   /usr/bin/ditto "$ROOT/dist/$APP_NAME.app" "$STAGE/dist/$APP_NAME.app"
   /usr/bin/ditto "$ROOT/dist/service" "$STAGE/dist/service"
 fi
-/usr/bin/osascript - "$STAGE" "$MODE" "$(id -u)" "$UPDATER" "$RESTORE" <<'APPLESCRIPT'
+/usr/bin/osascript - "$STAGE" "$MODE" "$(id -u)" "$UPDATER" "$EXTRA" <<'APPLESCRIPT'
 on run argv
   set updater to (item 1 of argv) & "/scripts/" & (item 4 of argv)
   set command to "SUDO_UID=" & quoted form of (item 3 of argv) & " /bin/launchctl asuser " & quoted form of (item 3 of argv) & " /usr/bin/python3 -IB " & quoted form of updater & " " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv)
-  if item 5 of argv is "1" then set command to command & " --restore-connection"
-  do shell script command with administrator privileges
+  if item 5 of argv is not "" then set command to command & " " & quoted form of (item 5 of argv)
+  with timeout of 600 seconds
+    do shell script command with administrator privileges
+  end timeout
 end run
 APPLESCRIPT
 if [[ "$MODE" == --apply ]]; then

@@ -12,6 +12,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import update
+from branding import BRAND
 
 STATUS = re.compile(rb'(?:OSStatus:\s*|status\s+)(-?\d+)')
 PROFILE = re.compile(r'^profile-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -39,25 +40,30 @@ def helper_for(update_module, command):
     if not stat.S_ISREG(source.lstat().st_mode):
         raise RuntimeError('unsafe credential helper source')
     update_module.install.safe_installed(installed)
-    if update_module.digest(source) != update_module.digest(installed):
-        raise RuntimeError('installed credential helper hash mismatch')
     return source, installed, account
 
 
-def run_authorization(update_module, command, runner=subprocess.run):
+def credential_acl(update_module, command, operation, runner):
     source, installed, account = helper_for(update_module, command)
     tool = update_module.ROOT / 'tools' / 'authorization-tool'
     update_module.source_ok(tool, {0, update_module.SOURCE_UID})
     if not stat.S_ISREG(tool.lstat().st_mode):
         raise RuntimeError('unsafe credential authorization tool')
-    expected = update_module.digest(source)
-    result = runner([str(tool), '--authorize', str(installed), account,
+    expected = update_module.digest(installed)
+    if operation == '--authorize' and update_module.digest(source) != expected:
+        raise RuntimeError('installed credential helper hash mismatch')
+    result = runner([str(tool), operation, str(installed), account,
                      '--expected-sha256', expected],
                     check=False, timeout=180, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if result.returncode:
-        raise RuntimeError('saved VPN credential authorization failed (OSStatus ' +
+        raise RuntimeError('saved VPN credential ' + ('authorization' if operation == '--authorize' else 'audit') +
+                           ' failed (OSStatus ' +
                            os_status(result.stderr) + ')')
+
+
+def run_authorization(update_module, command, runner=subprocess.run):
+    credential_acl(update_module, command, '--authorize', runner)
     result = runner(command, check=False, timeout=180, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if result.returncode:
@@ -73,7 +79,9 @@ def apply_with_reauthorization(update_module, uid, runner=subprocess.run):
         nonlocal verify_calls
         verify_calls += 1
         if verify_calls == 1:
-            return original_verify(commands, allow_legacy=True)
+            # Older helpers can only decrypt interactively. Audit the exact item before replacing them.
+            return original_verify(commands, check_legacy=lambda command:
+                                   credential_acl(update_module, command, '--audit', runner))
         if verify_calls != 2:
             raise RuntimeError('unexpected credential validation phase')
         for command in commands:
@@ -108,20 +116,50 @@ def control_action(operation):
         raise RuntimeError('VPN maintenance operation failed')
 
 
+def request_consent(uid):
+    changed = 0
+    for command in update.credential_commands():
+        source, installed, _ = helper_for(update, command)
+        changed += update.digest(source) != update.digest(installed)
+    if not changed:
+        return 3
+    if os.stat('/dev/console').st_uid != uid:
+        raise RuntimeError('VPN credential migration requires the logged-in user')
+    message = (f'本次更新需要检查 {changed} 条已保存的 VPN 凭据。仅在新版助手无法读取时，'
+               '为对应条目追加新版助手的访问权限，保留原密码和原有授权。\n\n'
+               'macOS 可能需要确认钥匙串权限。取消将结束本次更新。')
+    script = ('button returned of (display dialog ' + json.dumps(message, ensure_ascii=False) +
+              ' with title ' + json.dumps(BRAND.display_name, ensure_ascii=False) +
+              ' buttons {"取消", "允许迁移"} default button "允许迁移" cancel button "取消" with icon caution)')
+    result = subprocess.run(['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-u', '#' + str(uid),
+                             '/usr/bin/osascript', '-e', script], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=90)
+    if result.returncode or result.stdout.strip() != '允许迁移':
+        raise RuntimeError('VPN credential migration declined')
+    return 0
+
+
 def main(argv):
     if os.geteuid() != 0:
         raise RuntimeError('root required')
-    restore = len(argv) == 3 and argv[2] == '--restore-connection'
-    if (len(argv) not in (2, 3) or (len(argv) == 3 and not restore) or argv[0] != '--apply' or not argv[1].isdecimal()
+    if (len(argv) not in (2, 3) or argv[0] not in ('--apply', '--consent') or not argv[1].isdecimal()
             or not 0 < int(argv[1]) < 2**32 - 1):
-        raise RuntimeError('usage: reauthorize-update.py --apply UID')
+        raise RuntimeError('usage: reauthorize-update.py --apply|--consent UID')
+    uid = int(argv[1])
+    if argv[0] == '--consent' and len(argv) == 2:
+        return request_consent(uid)
+    if argv[0] != '--apply' or argv[2:] not in ([], ['--restore-connection'], ['--prompt']):
+        raise RuntimeError('invalid VPN credential migration mode')
+    if argv[2:] == ['--prompt'] and request_consent(uid) == 3:
+        return update.main(['--apply', argv[1]])
+    restore = argv[2:] == ['--restore-connection']
     if restore:
         transaction = update.transaction_path()
         if transaction.exists() or transaction.is_symlink():
             raise RuntimeError('unfinished update transaction; run --recover UID')
         control_action('stop')
     try:
-        apply_with_reauthorization(update, int(argv[1]))
+        apply_with_reauthorization(update, uid)
     except Exception:
         if restore and not update.transaction_path().exists():
             try:
@@ -136,7 +174,7 @@ def main(argv):
 
 if __name__ == '__main__':
     try:
-        main(sys.argv[1:])
+        sys.exit(main(sys.argv[1:]))
     except Exception as error:
         message = str(error)
         if message.startswith(('saved VPN credential authorization failed',

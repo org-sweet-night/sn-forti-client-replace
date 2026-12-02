@@ -47,6 +47,12 @@ def check_binaries(root):
     binaries = [app / ('Contents/MacOS/' + BRAND.app_name),
                 app / ('Contents/Library/HelperTools/' + BRAND.helper_label)]
     binaries += list((root / 'dist/service').glob('vpn-*'))
+    authorization = root / 'tools/authorization-tool'
+    if authorization.is_file() != (root / 'scripts/reauthorize-update.py').is_file():
+        raise RuntimeError('incomplete credential migration payload')
+    if authorization.is_file():
+        binaries.append(authorization)
+        install.code_signature(authorization, BRAND.authorization_id)
     runtime = root / 'dist/service/runtime'
     binaries += [p for p in runtime.iterdir() if p.is_file()]
     updater = app / ('Contents/Helpers/' + BRAND.updater_name + '.app')
@@ -101,7 +107,7 @@ def verify(root):
     print('Release payload, arm64/macOS 15 compatibility, signatures and self-tests verified.')
 
 
-def package():
+def package(*, credential_migration=False):
     branding.check_built(ROOT / 'dist' / (BRAND.app_name + '.app'))
     plist = plistlib.loads((ROOT / ('dist/' + BRAND.app_name + '.app/Contents/Info.plist')).read_bytes())
     if plist.get(BRAND.test_key):
@@ -133,6 +139,10 @@ def package():
         shutil.copytree(ROOT / 'dist/release-runtime/runtime', stage / 'dist/service/runtime')
         for helper in ('vpn-keychain', 'vpn-profile-keychain', 'vpn-sleep-setting'):
             shutil.copy2(ROOT / 'dist/service' / helper, stage / 'dist/service' / helper)
+        if credential_migration:
+            (stage / 'tools').mkdir()
+            shutil.copy2(ROOT / 'dist/vpn-keychain-authorization', stage / 'tools/authorization-tool')
+            shutil.copy2(ROOT / 'scripts/reauthorize-update.py', stage / 'scripts/reauthorize-update.py')
         shutil.copy2(ROOT / 'docs/DISTRIBUTION.md', stage / 'README.md')
         for label, command in [('Install', 'install.sh'), ('Update', 'update.sh')]:
             path = stage / (label + '.command')
@@ -161,7 +171,7 @@ def package():
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--verify':
         verify(Path(sys.argv[2]).resolve())
-    elif sys.argv[1:] == ['--package']:
-        package()
+    elif sys.argv[1:] in (['--package'], ['--package', '--credential-migration']):
+        package(credential_migration='--credential-migration' in sys.argv)
     else:
-        raise SystemExit('usage: release.py --package | --verify DIRECTORY')
+        raise SystemExit('usage: release.py --package [--credential-migration] | --verify DIRECTORY')

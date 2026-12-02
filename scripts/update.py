@@ -228,7 +228,7 @@ def credential_commands():
     return sorted(commands)
 
 
-def verify_credentials(commands, *, allow_legacy=False):
+def verify_credentials(commands, *, check_legacy=None):
     options = dict(check=True, timeout=10, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -236,10 +236,9 @@ def verify_credentials(commands, *, allow_legacy=False):
             try:
                 subprocess.run(command, **options)
             except subprocess.CalledProcessError as error:
-                if not allow_legacy or error.returncode != 2:
+                if check_legacy is None or error.returncode != 2:
                     raise
-                # Only explicitly authorized maintenance can use the old interactive helper.
-                subprocess.run((command[0], '--read', *command[2:]), **(options | {'timeout': 60}))
+                check_legacy(command)
     except Exception as error:
         raise RuntimeError('saved VPN credential access failed') from error
 

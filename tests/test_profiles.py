@@ -150,6 +150,19 @@ class Profiles(unittest.TestCase):
         self.prepare.assert_not_called()
         self.keychain.assert_not_called()
 
+    def test_password_is_saved_once_and_reused_after_disconnect(self):
+        account = c.account_for(A)
+        del self.secrets[account]
+        self.assertTrue(c.connect_profile(self.payload(A))['ok'])
+        self.assertEqual(self.secrets[account], b'fresh-secret')
+        self.assertEqual(self.get('profiles.json')[A]['credential_account'], account)
+        self.stop_service()
+        self.assertTrue(c.connect_profile(self.payload(A))['ok'])
+        self.stop_service()
+        self.assertTrue(c.connect_profile(self.payload(A, automatic=True))['ok'])
+        self.prepare.assert_called_once()
+        self.assertEqual(self.events.count(('key', 'store', account)), 1)
+
     def test_allow_once_does_not_interrupt_existing_connection(self):
         self.put('profiles.json', {A: saved(A)})
         self.keychain.side_effect = [s.SetupError('keychain'), b'a-secret', s.SetupError('keychain')]

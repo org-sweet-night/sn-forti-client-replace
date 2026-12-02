@@ -29,7 +29,7 @@ class ReauthorizationTests(unittest.TestCase):
             digest=lambda path: __import__('hashlib').sha256(path.read_bytes()).hexdigest())
         update.verify_calls = []
 
-        def verify(commands, *, allow_legacy=False):
+        def verify(commands, *, check_legacy=None):
             update.verify_calls.append(commands)
             if fail_precheck or (fail_postcheck and len(update.verify_calls) > 1):
                 raise RuntimeError('saved VPN credential access failed')
@@ -76,7 +76,7 @@ class ReauthorizationTests(unittest.TestCase):
             unreadable = (str(installed.parent / 'vpn-profile-keychain'), '--read-quiet',
                           'profile-11111111-1111-1111-1111-111111111111')
             checks = []
-            def verify(commands, *, allow_legacy=False):
+            def verify(commands, *, check_legacy=None):
                 checks.append(commands)
                 if len(checks) > 1 and commands == [unreadable]:
                     raise RuntimeError('saved VPN credential access failed')
@@ -98,6 +98,33 @@ class ReauthorizationTests(unittest.TestCase):
                 reauth.apply_with_reauthorization(update, 501,
                     lambda *args, **kwargs: calls.append(args))
             self.assertEqual(calls, [])
+
+    def test_old_helper_audit_precedes_authorization_and_never_reads_interactively(self):
+        with tempfile.TemporaryDirectory() as directory:
+            update, installed = self.fake_update(directory)
+            artifact = update.ARTIFACTS / installed.name
+            installed.write_bytes(b'old helper')
+            command = (str(installed), '--read-quiet')
+            calls = []
+
+            def verify(commands, *, check_legacy=None):
+                if check_legacy is None:
+                    raise RuntimeError('saved VPN credential access failed')
+                check_legacy(commands[0])
+
+            def apply(uid):
+                update.verify_credentials([command])
+                installed.write_bytes(artifact.read_bytes())
+                update.verify_credentials([command])
+
+            def runner(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0, stderr=b'')
+
+            update.verify_credentials, update.apply = verify, apply
+            reauth.apply_with_reauthorization(update, 501, runner)
+            self.assertEqual([call[1] for call in calls], ['--audit', '--authorize', '--read-quiet'])
+            self.assertNotEqual(calls[0][-1], calls[1][-1])
 
     def test_read_failure_reports_only_status_not_stderr(self):
         with tempfile.TemporaryDirectory() as directory:
