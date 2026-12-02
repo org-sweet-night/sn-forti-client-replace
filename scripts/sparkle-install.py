@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -23,6 +24,9 @@ TARGET = Path('/Library/Application Support/Local VPN')
 POLICY = TARGET / 'helper-policy.plist'
 TRANSACTION = TARGET / '.update-transaction'
 TMPDIR = '/private/tmp'
+MIGRATION_FAILURE = re.compile(
+    r'reauthorize update failed: (saved VPN credential (?:audit|authorization|access) failed'
+    r'(?: \(OSStatus (?:-?\d+|unknown)\))?)')
 
 
 def safe_root_path(path, *, allow_sticky=False):
@@ -138,9 +142,16 @@ def install(archive):
                 if not control_action(uid, control, 'stop'):
                     raise RuntimeError('could not stop VPN for update')
             for entrypoint, argument in ((apply, '--apply'), (updater, '--check')):
-                result = run(user_command(uid, '/usr/bin/python3', '-IB', entrypoint, argument, uid))
+                migrating = entrypoint == maintenance
+                result = run(user_command(uid, '/usr/bin/python3', '-IB', entrypoint, argument, uid),
+                             capture=migrating)
                 if result.returncode:
-                    raise RuntimeError('managed update ' + ('failed' if argument == '--apply' else 'verification failed'))
+                    message = 'managed update ' + ('failed' if argument == '--apply' else 'verification failed')
+                    if migrating:
+                        match = MIGRATION_FAILURE.fullmatch((result.stderr or '').strip())
+                        if match:
+                            message += ' (' + match[1] + ')'
+                    raise RuntimeError(message)
                 if transaction_exists():
                     raise RuntimeError('unfinished update transaction')
         if was_active:

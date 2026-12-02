@@ -53,6 +53,7 @@ def check_binaries(root):
     if authorization.is_file():
         binaries.append(authorization)
         install.code_signature(authorization, BRAND.authorization_id)
+        run(str(authorization), '--self-test')
     runtime = root / 'dist/service/runtime'
     binaries += [p for p in runtime.iterdir() if p.is_file()]
     updater = app / ('Contents/Helpers/' + BRAND.updater_name + '.app')

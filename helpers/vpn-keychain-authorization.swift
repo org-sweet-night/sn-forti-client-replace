@@ -132,38 +132,41 @@ private func keychainItem(_ account: String) throws -> SecKeychainItem {
 }
 
 private struct DecryptACL {
-    let acl: SecACL
     let applications: CFArray?
     let description: CFString
     let promptSelector: SecKeychainPromptSelector
 }
 
 private func decryptACLs(_ item: SecKeychainItem, access: inout SecAccess?) throws -> [DecryptACL] {
-    var status = SecKeychainItemCopyAccess(item, &access)
+    let status = SecKeychainItemCopyAccess(item, &access)
     guard status == errSecSuccess, let access else {
         throw Failure(message: "could not read item access rules", status: status)
     }
-    var list: CFArray?
-    status = SecAccessCopyACLList(access, &list)
-    guard status == errSecSuccess, let list, let entries = list as? [SecACL] else {
-        throw Failure(message: "could not enumerate item access rules", status: status)
-    }
     var result: [DecryptACL] = []
-    for acl in entries {
+    for acl in try accessRules(access) {
         let authorizations = SecACLCopyAuthorizations(acl) as? [CFString] ?? []
         guard authorizations.contains(where: { CFEqual($0, kSecACLAuthorizationDecrypt) }) else { continue }
         var applications: CFArray?
         var description: CFString?
         var selector = SecKeychainPromptSelector(rawValue: 0)
-        status = SecACLCopyContents(acl, &applications, &description, &selector)
+        let status = SecACLCopyContents(acl, &applications, &description, &selector)
         guard status == errSecSuccess, let description else {
             throw Failure(message: "could not inspect decrypt access rule", status: status)
         }
-        result.append(DecryptACL(acl: acl, applications: applications,
+        result.append(DecryptACL(applications: applications,
                                  description: description, promptSelector: selector))
     }
-    guard result.count == 1 else { throw Failure(message: "decrypt rule is ambiguous or missing") }
+    guard !result.isEmpty else { throw Failure(message: "decrypt rule is missing") }
     return result
+}
+
+private func accessRules(_ access: SecAccess) throws -> [SecACL] {
+    var list: CFArray?
+    let status = SecAccessCopyACLList(access, &list)
+    guard status == errSecSuccess, let entries = list as? [SecACL] else {
+        throw Failure(message: "could not enumerate item access rules", status: status)
+    }
+    return entries
 }
 
 private func matchCount(_ applications: CFArray?, identity: Data) throws -> Int? {
@@ -178,6 +181,19 @@ private func matchCount(_ applications: CFArray?, identity: Data) throws -> Int?
 
 private func installedHelper(_ name: String) -> String {
     installedDirectory + "/" + name
+}
+
+private func addDecryptRule(_ access: SecAccess, helper: SecTrustedApplication,
+                            description: CFString, selector: SecKeychainPromptSelector) throws {
+    var acl: SecACL?
+    let create = SecACLCreateWithSimpleContents(access, [helper] as CFArray, description, selector, &acl)
+    guard create == errSecSuccess, let acl else {
+        throw Failure(message: "could not create helper rule", status: create)
+    }
+    let restrict = SecACLUpdateAuthorizations(acl, [kSecACLAuthorizationDecrypt] as CFArray)
+    guard restrict == errSecSuccess else {
+        throw Failure(message: "could not restrict helper rule", status: restrict)
+    }
 }
 
 private func run(mode: String, newHelperPath: String, accountSelector: String, expectedHash: String) throws {
@@ -205,51 +221,75 @@ private func run(mode: String, newHelperPath: String, accountSelector: String, e
 
     let item = try keychainItem(account)
     var access: SecAccess?
-    let acl = try decryptACLs(item, access: &access)[0]
-    let newMatches = try matchCount(acl.applications, identity: candidateData)
-    let oldMatches: Int? = try oldData.flatMap { try matchCount(acl.applications, identity: $0) }
+    let rules = try decryptACLs(item, access: &access)
     if mode == "audit" {
-        let old = oldMatches.map(String.init) ?? "unknown"
-        if let newMatches {
-            print("audit: decrypt_acls=1 old_helper_matches=\(old) new_helper_matches=\(newMatches)")
-        } else {
-            print("audit: decrypt_acls=1 old_helper_matches=\(old) new_helper_matches=all-apps")
+        let newMatches = try rules.compactMap { try matchCount($0.applications, identity: candidateData) }
+        let oldMatches = try oldData.map { identity in
+            try rules.compactMap { try matchCount($0.applications, identity: identity) }.reduce(0, +)
         }
+        let current = newMatches.count == rules.count ? String(newMatches.reduce(0, +)) : "all-apps"
+        print("audit: decrypt_acls=\(rules.count) old_helper_matches=\(oldMatches.map(String.init) ?? "unknown") new_helper_matches=\(current)")
         return
     }
     guard mode == "authorize" else { throw Failure(message: "invalid operation") }
-    guard let applications = acl.applications else {
+    if rules.contains(where: { $0.applications == nil }) {
         print("authorize: already authorized by all-apps ACL; unchanged")
         return
     }
-    guard let list = applications as? [SecTrustedApplication] else {
-        throw Failure(message: "invalid trusted application list")
-    }
-    // A legacy opaque entry can compare equal while the current binary still
-    // needs interaction. Explicit reauthorization binds a fresh application
-    // object to the installed binary and retains every existing trust entry.
-    var updated = list
-    updated.append(candidateIdentity)
-    let setACLStatus = SecACLSetContents(acl.acl, updated as CFArray,
-                                         acl.description, acl.promptSelector)
-    guard setACLStatus == errSecSuccess else {
-        let restoreStatus = SecACLSetContents(acl.acl, applications,
-                                              acl.description, acl.promptSelector)
-        if restoreStatus != errSecSuccess {
-            throw Failure(message: "ACL update failed and in-memory restore failed", status: restoreStatus)
-        }
-        throw Failure(message: "could not update decrypt access rule", status: setACLStatus)
-    }
     guard let access else { throw Failure(message: "missing access object") }
+    // Existing decrypt rules can also grant other operations. Keep their trusted applications intact.
+    try addDecryptRule(access, helper: candidateIdentity, description: rules[0].description,
+                       selector: rules[0].promptSelector)
     let persistStatus = SecKeychainItemSetAccess(item, access)
     guard persistStatus == errSecSuccess else {
-        _ = SecACLSetContents(acl.acl, applications, acl.description, acl.promptSelector)
-        throw Failure(message: "could not save access rule; original list restored in memory", status: persistStatus)
+        throw Failure(message: "could not save helper rule", status: persistStatus)
     }
     print("authorize: helper added to decrypt ACL; credential data unchanged")
 }
 
+private func selfTest() throws {
+    let legacy = try trustedApplication("/usr/bin/codesign")
+    let candidate = try trustedApplication("/usr/bin/security")
+    let name = "VPN ACL self-test" as CFString
+    let selector = SecKeychainPromptSelector(rawValue: 0)
+    var value: SecAccess?
+    let code = SecAccessCreate(name, [legacy] as CFArray, &value)
+    guard code == errSecSuccess, let access = value else { throw Failure(message: "self-test access", status: code) }
+    for _ in 0..<3 {
+        try addDecryptRule(access, helper: legacy, description: name, selector: selector)
+    }
+    let before = try accessRules(access)
+    let decryptCount = before.filter { rule in
+        (SecACLCopyAuthorizations(rule) as? [CFString] ?? []).contains { CFEqual($0, kSecACLAuthorizationDecrypt) }
+    }.count
+    try require(decryptCount == 4, "self-test requires four original decrypt rules")
+    try addDecryptRule(access, helper: candidate, description: name, selector: selector)
+    let after = try accessRules(access)
+    try require(after.count == before.count + 1 && before.allSatisfy { original in
+        after.contains { CFEqual($0, original) }
+    }, "self-test changed existing ACL entries")
+    guard let added = after.first(where: { acl in !before.contains { CFEqual($0, acl) } }),
+          let operations = SecACLCopyAuthorizations(added) as? [CFString], operations.count == 1,
+          CFEqual(operations[0], kSecACLAuthorizationDecrypt) else {
+        throw Failure(message: "self-test helper rule is not decrypt-only")
+    }
+    var apps: CFArray?
+    var description: CFString?
+    var promptSelector = selector
+    let contents = SecACLCopyContents(added, &apps, &description, &promptSelector)
+    try require(contents == errSecSuccess && apps.map { CFArrayGetCount($0) } == 1,
+                "self-test helper rule must authorize exactly one application")
+    let matches = try matchCount(apps, identity: trustedData(candidate))
+    try require(matches == 1, "self-test helper rule must authorize the candidate")
+    print("credential authorization self-test passed")
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
+if args == ["--self-test"] {
+    do { try selfTest(); exit(0) }
+    catch let error as Failure { fail(error.message, error.status) }
+    catch { fail("self-test failed") }
+}
 guard args.count == 5, args[0] == "--audit" || args[0] == "--authorize",
       args[3] == "--expected-sha256" else {
     fputs("usage: vpn-keychain-authorization --audit|--authorize NEWHELPER ACCOUNT --expected-sha256 HASH\n", stderr)

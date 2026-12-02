@@ -16,6 +16,9 @@ from branding import BRAND
 
 STATUS = re.compile(rb'(?:OSStatus:\s*|status\s+)(-?\d+)')
 PROFILE = re.compile(r'^profile-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
+SAFE_FAILURE = re.compile(
+    r'saved VPN credential (?:audit|authorization|access) failed(?: \(OSStatus (?:-?\d+|unknown)\))?'
+    r'|update failed; recovery transaction retained')
 
 
 def os_status(stderr):
@@ -176,11 +179,13 @@ if __name__ == '__main__':
     try:
         sys.exit(main(sys.argv[1:]))
     except Exception as error:
-        message = str(error)
-        if message.startswith(('saved VPN credential authorization failed',
-                               'saved VPN credential access failed',
-                               'update failed; recovery transaction retained')):
-            print('reauthorize update failed: ' + message, file=sys.stderr)
-        else:
-            print('reauthorize update failed', file=sys.stderr)
+        detail = None
+        while error is not None:
+            message = str(error)
+            if SAFE_FAILURE.fullmatch(message):
+                detail = message
+                if 'recovery transaction retained' in detail:
+                    break
+            error = error.__cause__
+        print('reauthorize update failed' + (': ' + detail if detail else ''), file=sys.stderr)
         raise SystemExit(1)

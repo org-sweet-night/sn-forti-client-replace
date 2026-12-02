@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -286,6 +287,19 @@ class SparkleInstallTests(unittest.TestCase):
         result, calls = self.run_install([subprocess.CompletedProcess([], 3)], maintenance=True)
         self.assertEqual(result, 0)
         self.assertEqual(Path(calls[2][-3]).name, 'update.py')
+
+    def test_migration_failure_logs_only_recognized_diagnostic(self):
+        safe = 'reauthorize update failed: saved VPN credential audit failed (OSStatus -25300)'
+        for stderr, visible in ((safe, True), (safe + '\nprivate command output', False)):
+            with self.subTest(visible=visible), patch('sys.stderr', new_callable=io.StringIO) as log:
+                result, calls = self.run_install([subprocess.CompletedProcess([], 0),
+                                                  subprocess.CompletedProcess([], 0),
+                                                  subprocess.CompletedProcess([], 1, stderr=stderr)],
+                                                 maintenance=True)
+                self.assertNotEqual(result, 0)
+                self.assertEqual(calls[-1][-1], 'start')
+                self.assertEqual('OSStatus -25300' in log.getvalue(), visible)
+                self.assertNotIn('private command output', log.getvalue())
 
 
 if __name__ == '__main__':
