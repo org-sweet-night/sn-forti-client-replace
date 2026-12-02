@@ -24,9 +24,9 @@ def os_status(stderr):
 
 def helper_for(update_module, command):
     args = tuple(map(str, command))
-    if len(args) == 2 and args[1] == '--read':
+    if len(args) == 2 and args[1] == '--read-quiet':
         name, account = 'vpn-keychain', 'primary'
-    elif (len(args) == 3 and args[1] == '--read'
+    elif (len(args) == 3 and args[1] == '--read-quiet'
           and (match := PROFILE.fullmatch(args[2]))):
         name, account = 'vpn-profile-keychain', match.group(1)
     else:
@@ -73,7 +73,7 @@ def apply_with_reauthorization(update_module, uid, runner=subprocess.run):
         nonlocal verify_calls
         verify_calls += 1
         if verify_calls == 1:
-            return original_verify(commands)
+            return original_verify(commands, allow_legacy=True)
         if verify_calls != 2:
             raise RuntimeError('unexpected credential validation phase')
         for command in commands:

@@ -50,7 +50,7 @@ def keychain(action, secret=None, account=None):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=30)
     if result.returncode:
-        if action in ('read', 'delete') and b'OSStatus: -25300' in result.stderr:
+        if action in ('read', 'read-quiet', 'delete') and b'OSStatus: -25300' in result.stderr:
             return None
         raise SetupError('keychain')
     return result.stdout
@@ -123,7 +123,7 @@ def restore(old, secret):
         keychain('delete')
     else:
         keychain('store', secret)
-        if keychain('read') != secret:
+        if keychain('read-quiet') != secret:
             raise SetupError('rollback')
     if old is None:
         (BASE / 'settings.json').unlink(missing_ok=True)
@@ -134,7 +134,7 @@ def restore(old, secret):
 def commit(settings, password, previous):
     try:
         keychain('store', password)
-        if keychain('read') != password:
+        if keychain('read-quiet') != password:
             raise SetupError('keychain')
         atomic_settings(json.dumps(settings, ensure_ascii=False).encode())
     except Exception:

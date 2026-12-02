@@ -278,18 +278,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
     }
     static func actionTitle(selectedID: String?, status: StatusReply?) -> String {
         if status?.state == .installationRequired { return "安装 VPN 组件…" }
+        if status?.state == .error, status?.profileID != nil, selectedID != nil { return "重新连接" }
         if let selectedID, isActive(selectedID, status: status) { return "断开" }
         if let status, status.state != .stopped || status.autostart { return status.profileID == nil ? "断开当前连接" : "切换并连接" }
         return "连接"
     }
     static func shouldConnectOnOpen(enabled: Bool, selectedID: String?, status: StatusReply) -> Bool {
         guard enabled, selectedID != nil else { return false }
-        return status.state == .stopped || (status.state == .error && status.profileID != nil)
+        return status.state == .stopped
     }
     func connectOnOpen(status: StatusReply) {
         guard launchConnectionPending, !busy, !needsInstallation else { return }
         launchConnectionPending = false
-        if Self.shouldConnectOnOpen(enabled: autoConnectOnOpen, selectedID: selected?.id, status: status) { connectSelected() }
+        if Self.shouldConnectOnOpen(enabled: autoConnectOnOpen, selectedID: selected?.id, status: status) {
+            connectSelected(reauth: false, automatic: true)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -490,7 +493,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         connectButton.title = buttonTitle
         connectButton.isEnabled = needsInstallation ? !busy : canMutate && selected != nil && (!title.hasPrefix("断开") || hasActiveConnection)
         reauthButton.isEnabled = canMutate && selected != nil && !needsInstallation
-        detailMessage.stringValue = needsInstallation ? "修复后可继续使用原有连接配置。" : ""
+        if needsInstallation {
+            detailMessage.stringValue = "修复后可继续使用原有连接配置。"
+        } else {
+            detailMessage.stringValue = lastStatus?.state == .error ? lastStatus?.message ?? "" : ""
+        }
         editButton.isEnabled = canMutate && selected != nil && !selectedIsActive
         createButton.isEnabled = canMutate
         moreButton.isEnabled = canMutate && selected != nil
@@ -784,12 +791,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         } }
     }
     @objc func primaryAction() {
-        if selectedIsActive || Self.actionTitle(selectedID: selected?.id, status: lastStatus) == "断开当前连接" { disconnect() }
+        if Self.actionTitle(selectedID: selected?.id, status: lastStatus).hasPrefix("断开") { disconnect() }
         else { connectSelected() }
     }
     @objc func connectSelected() { connectSelected(reauth: false) }
     @objc func connectMenuAction() { connectSelected(reauth: false) }
-    func connectSelected(reauth: Bool) {
+    func connectSelected(reauth: Bool, automatic: Bool = false) {
         if needsInstallation { showInstallationHelp(); return }
         guard let profile = selected, !busy, storeError == nil else { return }
         if preview {
@@ -799,6 +806,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         busy = true; statusGeneration += 1; operationMessage = "正在连接 VPN…"; updateControls(); updateStatusAccessibility()
         var payload: [String: Any] = ["id": profile.id, "name": profile.name, "server": profile.server, "port": profile.port, "username": profile.username]
         if reauth { payload["reauth"] = true }
+        if automatic { payload["automatic"] = true }
         Service.action("connect-profile", payload: payload) { [weak self] result in DispatchQueue.main.async {
             guard let self else { return }; self.busy = false; self.operationMessage = ""
             if case .failure(let error) = result { self.alertActionError(error) }
@@ -905,7 +913,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         precondition(actionTitle(selectedID: b.id, status: active) == "切换并连接")
         precondition(!isActive(b.id, status: active))
         let authError = StatusReply(state: .error, reachable: false, autostart: true, message: "认证失败", profileID: a.id)
-        precondition(canStop(status: authError) && actionTitle(selectedID: a.id, status: authError) == "断开")
+        precondition(canStop(status: authError) && actionTitle(selectedID: a.id, status: authError) == "重新连接")
         let unreadable = StatusReply(state: .error, reachable: false, autostart: false, message: "无法读取 VPN 状态", profileID: nil)
         precondition(canStop(status: unreadable) && actionTitle(selectedID: b.id, status: unreadable) == "断开当前连接")
         let stopped = previewStatus("disconnected")
@@ -915,7 +923,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         precondition(!shouldConnectOnOpen(enabled: true, selectedID: a.id, status: active))
         precondition(!shouldConnectOnOpen(enabled: true, selectedID: b.id, status: active))
         precondition(!shouldConnectOnOpen(enabled: true, selectedID: a.id, status: unreadable))
-        precondition(shouldConnectOnOpen(enabled: true, selectedID: a.id, status: authError))
+        precondition(!shouldConnectOnOpen(enabled: true, selectedID: a.id, status: authError))
         for state in [VPNState.connecting, .reconnecting, .degraded] {
             let status = StatusReply(state: state, reachable: false, autostart: true, message: "", profileID: a.id)
             precondition(!shouldConnectOnOpen(enabled: true, selectedID: a.id, status: status))

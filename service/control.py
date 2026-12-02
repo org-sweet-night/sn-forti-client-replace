@@ -24,6 +24,7 @@ LABEL = 'local.vpn.autoconnect'
 JOB = 'system/' + LABEL
 DAEMON = BASE / (LABEL + '.plist')
 ENV = connect.ENV
+CREDENTIAL_UNAVAILABLE = '无法自动读取钥匙串凭据。请手动连接，如有系统授权提示请选择“始终允许”。'
 
 
 class ControlError(Exception):
@@ -121,6 +122,8 @@ def status():
             state, message = 'stopped', '连接已停止'
         elif record.get('error') in ('network', 'session_expired'):
             state, message = 'reconnecting', '正在等待自动恢复连接'
+        elif record.get('error') == 'credential_unavailable':
+            state, message = 'error', CREDENTIAL_UNAVAILABLE
         elif record.get('error'):
             state, message = 'error', '连接已停止重试，请检查认证或配置后重新连接'
         elif record.get('state') in (None, 'connecting', 'reconnecting'):
@@ -166,7 +169,7 @@ def validate_active():
         raise ControlError('当前配置无效，请重新验证后连接')
 
 
-def start():
+def start(*, wait_for_runner=True):
     validate_active()
     validate_daemon()
     launch(['enable', JOB])
@@ -175,6 +178,8 @@ def start():
         launch(['bootstrap', 'system', str(DAEMON)])
     elif not pid:
         launch(['kickstart', JOB])
+    if not wait_for_runner:
+        return
     # Give launchd a short bounded opportunity to assign the initial runner PID.
     if not pid:
         deadline = time.monotonic() + 3
@@ -360,7 +365,7 @@ def restore_data(files, account, secret, restore_secret):
                 setup.keychain('delete', account=account)
             else:
                 setup.keychain('store', secret, account=account)
-                if setup.keychain('read', account=account) != secret:
+                if setup.keychain('read-quiet', account=account) != secret:
                     raise ControlError('凭据恢复失败')
         except Exception:
             failed = True
@@ -373,16 +378,32 @@ def restore_data(files, account, secret, restore_secret):
         raise ControlError('配置恢复失败')
 
 
+def saved_credential_readable(account):
+    try:
+        return setup.keychain('read-quiet', account=account) is not None
+    except setup.SetupError:
+        try:
+            if (setup.keychain('read', account=account) is not None
+                    and setup.keychain('read-quiet', account=account) is not None):
+                return True
+        except (setup.SetupError, subprocess.TimeoutExpired):
+            pass
+        raise ControlError(CREDENTIAL_UNAVAILABLE)
+
+
 def activate(value, profile):
     identity = value['id']
     account = account_for(identity)
     profiles = registry()
     cached = profiles.get(identity)
+    automatic = value.get('automatic') is True
     password = None
     if cached and cached['connection'] == profile and value.get('reauth') is not True:
         settings = dict(cached, profile=value['name'])
-        if setup.keychain('read', account=account) is None:
+        if not automatic and not saved_credential_readable(account):
             settings, password = setup.prepare(value['name'], profile)
+    elif automatic:
+        raise ControlError('此配置需要手动连接一次，完成认证后才能自动连接。')
     else:
         settings, password = setup.prepare(value['name'], profile)
     settings = dict(settings, profile_id=identity, credential_account=account)
@@ -390,14 +411,17 @@ def activate(value, profile):
     old_secret = setup.keychain('read', account=account) if password is not None else None
     files = {name: read_file(name) for name in ('settings.json', 'profiles.json')}
     enabled, loaded = autostart(), job()[0]
+    if automatic and loaded:
+        raise ControlError('VPN 后台服务已启动，请检查连接状态。')
     validate_daemon()
     secret_touched = data_touched = started = False
     try:
-        stop()
+        if not automatic:
+            stop()
         if password is not None:
             secret_touched = True
             setup.keychain('store', password, account=account)
-            if setup.keychain('read', account=account) != password:
+            if setup.keychain('read-quiet', account=account) != password:
                 raise ControlError('凭据保存验证失败')
         profiles[identity] = settings
         data_touched = True
@@ -405,7 +429,7 @@ def activate(value, profile):
         write_file('settings.json', json.dumps(settings, ensure_ascii=False).encode())
         publish('connecting')
         started = True
-        start()
+        start(wait_for_runner=not automatic)
     except Exception:
         try:
             if started:
@@ -423,10 +447,10 @@ def activate(value, profile):
 
 def connect_profile(path):
     value = input_json(path)
-    if set(value) not in ({'id', 'name', 'server', 'port', 'username'},
-                          {'id', 'name', 'server', 'port', 'username', 'reauth'}):
+    if set(value) - {'reauth', 'automatic'} != {'id', 'name', 'server', 'port', 'username'}:
         raise ControlError('配置字段无效')
-    if not valid_id(value['id']) or ('reauth' in value and type(value['reauth']) is not bool):
+    if (not valid_id(value['id']) or any(type(value[key]) is not bool for key in ('reauth', 'automatic') if key in value)
+            or (value.get('reauth') and value.get('automatic'))):
         raise ControlError('配置标识或认证选项无效')
     _, profile = validate_profile({key: value[key] for key in ('name', 'server', 'port', 'username')})
     return activate(value, profile)

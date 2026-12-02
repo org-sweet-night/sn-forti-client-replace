@@ -33,7 +33,7 @@ def load_profile(settings):
 
 
 def credential_command(settings, action='read'):
-    if action not in ('read', 'store', 'delete'):
+    if action not in ('read', 'read-quiet', 'store', 'delete'):
         raise ValueError('configuration')
     identity = settings.get('profile_id', 'primary')
     if not isinstance(identity, str) or not (identity == 'primary' or re.fullmatch(
@@ -75,7 +75,7 @@ def credential_user_id():
 
 
 def credential_run_command(settings):
-    return ['/bin/launchctl', 'asuser', str(credential_user_id())] + credential_command(settings)
+    return ['/bin/launchctl', 'asuser', str(credential_user_id())] + credential_command(settings, 'read-quiet')
 
 
 def command(profile, pin, base=BASE):
@@ -222,12 +222,18 @@ def run():
         profile = load_profile(settings)
         argv = command(profile, settings['servercert'])
         write_status('connecting')
-        credential = subprocess.run(credential_run_command(settings),
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    env=ENV, timeout=30, check=True).stdout
-        if not credential or len(credential) > 4096 or b'\n' in credential or b'\r' in credential or b'\0' in credential:
-            raise ValueError('credential')
-        credential.decode('utf-8')
+        try:
+            credential = subprocess.run(credential_run_command(settings), stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        env=ENV, timeout=30, check=True).stdout
+            if not credential or len(credential) > 4096 or any(c in credential for c in (0, 10, 13)):
+                raise ValueError('credential')
+            credential.decode('utf-8')
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError):
+            write_status('stopped', 'credential_unavailable')
+            return 0
         if interrupted:
             write_status('stopped')
             return 0

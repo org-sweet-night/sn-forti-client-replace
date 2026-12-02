@@ -59,7 +59,7 @@ class Profiles(unittest.TestCase):
 
     def key(self, action, secret=None, account=None):
         self.events.append(('key', action, account))
-        if action == 'read':
+        if action in ('read', 'read-quiet'):
             return self.secrets.get(account)
         if action == 'store':
             self.secrets[account] = secret
@@ -77,7 +77,7 @@ class Profiles(unittest.TestCase):
         self.events.append(('stop',))
         self.loaded = self.enabled = False
 
-    def start_service(self):
+    def start_service(self, *, wait_for_runner=True):
         self.events.append(('start',))
         self.loaded = self.enabled = True
         return {'ok': True}
@@ -132,6 +132,34 @@ class Profiles(unittest.TestCase):
         self.assertEqual(self.secrets['profile-' + A], b'a-secret')
         self.assertEqual(self.secrets['profile-' + B], b'fresh-secret')
         self.assertEqual(self.secrets[None], b'primary-secret')
+
+    def test_automatic_connection_uses_only_unchanged_saved_profiles(self):
+        self.enabled = self.loaded = False
+        self.put('profiles.json', {A: saved(A)})
+        with self.assertRaisesRegex(c.ControlError, '需要手动连接'):
+            c.connect_profile(self.payload(B, automatic=True))
+        with self.assertRaisesRegex(c.ControlError, '需要手动连接'):
+            c.connect_profile(self.payload(A, automatic=True, server='changed.example.test'))
+        self.stop.assert_not_called()
+        self.assertTrue(c.connect_profile(self.payload(A, automatic=True))['ok'])
+        self.assertEqual(self.get('settings.json')['credential_account'], 'profile-' + A)
+        with self.assertRaisesRegex(c.ControlError, '后台服务已启动'):
+            c.connect_profile(self.payload(A, automatic=True))
+        self.stop.assert_not_called()
+        self.start.assert_called_once_with(wait_for_runner=False)
+        self.prepare.assert_not_called()
+        self.keychain.assert_not_called()
+
+    def test_allow_once_does_not_interrupt_existing_connection(self):
+        self.put('profiles.json', {A: saved(A)})
+        self.keychain.side_effect = [s.SetupError('keychain'), b'a-secret', s.SetupError('keychain')]
+        with self.assertRaisesRegex(c.ControlError, '始终允许'):
+            c.connect_profile(self.payload(A))
+        self.assertEqual([call.args[0] for call in self.keychain.call_args_list],
+                         ['read-quiet', 'read', 'read-quiet'])
+        self.stop.assert_not_called()
+        self.start.assert_not_called()
+        self.prepare.assert_not_called()
 
     def test_auth_failure_changes_nothing(self):
         before = (self.base / 'settings.json').read_bytes()
@@ -268,7 +296,8 @@ class Profiles(unittest.TestCase):
 
     def test_input_id_and_reauth_boundaries(self):
         for identity, changes in [('PRIMARY', {}), (A.upper(), {}), ('../primary', {}),
-                                  (A, {'reauth': 'yes'}), (A, {'extra': True})]:
+                                  (A, {'reauth': 'yes'}), (A, {'extra': True}),
+                                  (A, {'automatic': 'yes'}), (A, {'automatic': True, 'reauth': True})]:
             with self.assertRaises(c.ControlError):
                 c.connect_profile(self.payload(identity, **changes))
         self.prepare.assert_not_called()

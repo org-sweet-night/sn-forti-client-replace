@@ -203,11 +203,11 @@ def credential_commands():
         identity = settings.get('profile_id', 'primary')
         account = settings.get('credential_account')
         if identity == 'primary' and account is None:
-            commands.add((str(install.TARGET / 'vpn-keychain'), '--read'))
+            commands.add((str(install.TARGET / 'vpn-keychain'), '--read-quiet'))
         elif (isinstance(identity, str) and re.fullmatch(
                 r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', identity)
                 and account == 'profile-' + identity):
-            commands.add((str(install.TARGET / 'vpn-profile-keychain'), '--read', account))
+            commands.add((str(install.TARGET / 'vpn-profile-keychain'), '--read-quiet', account))
         else:
             raise RuntimeError('invalid saved VPN state')
 
@@ -228,10 +228,18 @@ def credential_commands():
     return sorted(commands)
 
 
-def verify_credentials(commands):
+def verify_credentials(commands, *, allow_legacy=False):
+    options = dict(check=True, timeout=10, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for command in commands:
-            subprocess.run(command, check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                subprocess.run(command, **options)
+            except subprocess.CalledProcessError as error:
+                if not allow_legacy or error.returncode != 2:
+                    raise
+                # Only explicitly authorized maintenance can use the old interactive helper.
+                subprocess.run((command[0], '--read', *command[2:]), **(options | {'timeout': 60}))
     except Exception as error:
         raise RuntimeError('saved VPN credential access failed') from error
 

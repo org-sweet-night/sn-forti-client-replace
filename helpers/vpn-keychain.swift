@@ -30,7 +30,7 @@ func profileAccount(_ value: String) -> Bool {
 }
 
 func command(_ args: [String]) -> (operation: String, account: String)? {
-    guard (1...2).contains(args.count), ["--store", "--read", "--delete"].contains(args[0]) else { return nil }
+    guard (1...2).contains(args.count), ["--store", "--read", "--read-quiet", "--delete"].contains(args[0]) else { return nil }
     if args.count == 1 { return (args[0], "primary") }
     guard profileAccount(args[1]) else { return nil }
     return (args[0], args[1])
@@ -46,6 +46,8 @@ func selfTest() {
     assert(parsePassword(Data([0xff])) == nil)
     assert(command(["--store"])?.account == "primary")
     assert(command(["--read", "profile-01234567-89ab-cdef-0123-456789abcdef"])?.account == "profile-01234567-89ab-cdef-0123-456789abcdef")
+    assert(command(["--read-quiet"])?.operation == "--read-quiet")
+    assert(command(["--read-quiet", "profile-01234567-89ab-cdef-0123-456789abcdef"])?.account == "profile-01234567-89ab-cdef-0123-456789abcdef")
     assert(command(["--delete", "profile-ffffffff-ffff-ffff-ffff-ffffffffffff"]) != nil)
     assert(command(["--read", "primary"]) == nil)
     assert(command(["--read", "anything"]) == nil)
@@ -87,9 +89,13 @@ func accessForThisTool() -> SecAccess {
 let args = Array(CommandLine.arguments.dropFirst())
 if args == ["--self-test"] { selfTest(); exit(0) }
 guard let parsed = command(args) else {
-    fputs("usage: vpn-profile-keychain --store|--read|--delete [profile-UUID]|--self-test\n", stderr); exit(2)
+    fputs("usage: vpn-profile-keychain --store|--read|--read-quiet|--delete [profile-UUID]|--self-test\n", stderr); exit(2)
 }
 rootOnly()
+if parsed.operation == "--read-quiet" {
+    let code = SecKeychainSetUserInteractionAllowed(false)
+    guard code == errSecSuccess else { status(code) }
+}
 let keychain = openKeychain()
 let item = itemAttributes(parsed.account)
 var search = item
@@ -124,13 +130,18 @@ case "--store":
     } else if update != errSecSuccess {
         status(update)
     }
-case "--read":
-    var match = search
-    match[kSecReturnData as String] = true
-    var result: CFTypeRef?
-    let code = SecItemCopyMatching(match as CFDictionary, &result)
-    guard code == errSecSuccess, let data = result as? Data else { status(code) }
-    FileHandle.standardOutput.write(data)
+case "--read", "--read-quiet":
+    var size: UInt32 = 0
+    var data: UnsafeMutableRawPointer?
+    let code = service.withCString { serviceName in
+        parsed.account.withCString { accountName in
+            SecKeychainFindGenericPassword(keychain, UInt32(service.utf8.count), serviceName,
+                                           UInt32(parsed.account.utf8.count), accountName, &size, &data, nil)
+        }
+    }
+    guard code == errSecSuccess, let data else { status(code) }
+    FileHandle.standardOutput.write(Data(bytes: data, count: Int(size)))
+    SecKeychainItemFreeContent(nil, data)
 case "--delete":
     let code = SecItemDelete(search as CFDictionary)
     guard code == errSecSuccess else { status(code) }

@@ -145,11 +145,24 @@ class UpdateCheckTests(unittest.TestCase):
         (self.target / 'profiles.json').write_text(json.dumps(profiles))
         commands = update.credential_commands()
         self.assertEqual(len(commands), 2)
+        self.assertTrue(all(command[1] == '--read-quiet' for command in commands))
         with patch.object(update.install, 'safe_installed', side_effect=lambda p: p.lstat()), \
              patch.object(update.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, commands[1])):
             with self.assertRaisesRegex(RuntimeError, 'saved VPN credential access failed') as error:
                 update.verify_credentials(commands)
         self.assertNotIn(identity, str(error.exception))
+
+    def test_only_explicit_maintenance_allows_legacy_read_command(self):
+        command = (str(self.target / 'vpn-keychain'), '--read-quiet')
+        unsupported = subprocess.CalledProcessError(2, command)
+        with patch.object(update.subprocess, 'run', side_effect=unsupported) as run:
+            with self.assertRaisesRegex(RuntimeError, 'saved VPN credential access failed'):
+                update.verify_credentials([command])
+            run.assert_called_once()
+        with patch.object(update.subprocess, 'run', side_effect=[unsupported, None]) as run:
+            update.verify_credentials([command], allow_legacy=True)
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [command, (command[0], '--read')])
 
     def _apply_patches(self):
         def helper_install(app, uid, already_locked=False):

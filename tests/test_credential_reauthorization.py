@@ -29,14 +29,14 @@ class ReauthorizationTests(unittest.TestCase):
             digest=lambda path: __import__('hashlib').sha256(path.read_bytes()).hexdigest())
         update.verify_calls = []
 
-        def verify(commands):
+        def verify(commands, *, allow_legacy=False):
             update.verify_calls.append(commands)
             if fail_precheck or (fail_postcheck and len(update.verify_calls) > 1):
                 raise RuntimeError('saved VPN credential access failed')
 
         def apply(uid):
-            update.verify_credentials([(str(installed), '--read')])
-            update.verify_credentials([(str(installed), '--read')])
+            update.verify_credentials([(str(installed), '--read-quiet')])
+            update.verify_credentials([(str(installed), '--read-quiet')])
 
         update.verify_credentials = verify
         update.apply = apply
@@ -56,7 +56,7 @@ class ReauthorizationTests(unittest.TestCase):
             self.assertEqual(len(update.verify_calls), 2)
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[0][0][1:4], ['--authorize', str(installed), 'primary'])
-            self.assertEqual(calls[1][0], (str(installed), '--read'))
+            self.assertEqual(calls[1][0], (str(installed), '--read-quiet'))
             self.assertTrue(all(call[1]['stdin'] == subprocess.DEVNULL and
                                 call[1]['stdout'] == subprocess.DEVNULL and
                                 call[1]['timeout'] == 180 for call in calls))
@@ -72,11 +72,11 @@ class ReauthorizationTests(unittest.TestCase):
     def test_authorizes_only_the_command_whose_postcheck_failed(self):
         with tempfile.TemporaryDirectory() as directory:
             update, installed = self.fake_update(directory)
-            readable = (str(installed), '--read')
-            unreadable = (str(installed.parent / 'vpn-profile-keychain'), '--read',
+            readable = (str(installed), '--read-quiet')
+            unreadable = (str(installed.parent / 'vpn-profile-keychain'), '--read-quiet',
                           'profile-11111111-1111-1111-1111-111111111111')
             checks = []
-            def verify(commands):
+            def verify(commands, *, allow_legacy=False):
                 checks.append(commands)
                 if len(checks) > 1 and commands == [unreadable]:
                     raise RuntimeError('saved VPN credential access failed')

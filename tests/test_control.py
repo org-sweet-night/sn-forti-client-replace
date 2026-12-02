@@ -47,6 +47,7 @@ class Tests(unittest.TestCase):
                     (True, True, 'network', 'reconnecting'),
                     (True, True, 'session_expired', 'reconnecting'),
                     (True, True, 'authentication', 'error'),
+                    (True, True, 'credential_unavailable', 'error'),
                     (True, True, 'certificate', 'error'),
                     (True, True, None, 'error'),
                     (True, False, 'network', 'stopped'),
@@ -59,6 +60,8 @@ class Tests(unittest.TestCase):
                     result = control.status()
                     self.assertEqual(result['state'], expected)
                     self.assertEqual(result['autostart'], loaded and enabled)
+                    if error == 'credential_unavailable':
+                        self.assertIn('始终允许', result['message'])
                     self.assertFalse(result['reachable'])
                     reachable.assert_not_called()
         with patch.object(control, 'autostart', return_value=True), \
@@ -141,7 +144,7 @@ class Tests(unittest.TestCase):
                 if action == 'store':
                     secrets[0] = secret
                     return b''
-                if action == 'read':
+                if action == 'read-quiet':
                     return secrets[0]
                 self.fail('unexpected deletion')
             real_atomic = setup.atomic_settings

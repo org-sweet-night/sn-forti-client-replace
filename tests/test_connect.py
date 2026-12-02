@@ -36,7 +36,7 @@ class Checks(unittest.TestCase):
                  mock.patch.object(Path, 'lstat', root_owned):
                 self.assertEqual(runner.credential_user_id(), 501)
                 self.assertEqual(runner.credential_run_command({}), [
-                    '/bin/launchctl', 'asuser', '501', str(runner.BASE / 'vpn-keychain'), '--read'])
+                    '/bin/launchctl', 'asuser', '501', str(runner.BASE / 'vpn-keychain'), '--read-quiet'])
                 configured = dict(policy, clientRequirement='identifier "local.demovpn.desktop" and cdhash H"' + 'b' * 40 + '"')
                 policy_path.write_bytes(plistlib.dumps(configured))
                 self.assertEqual(runner.credential_user_id(), 501)
@@ -145,6 +145,25 @@ class Checks(unittest.TestCase):
             self.assertIsNotNone(next_lock)
             next_lock.close()
 
+    def test_unavailable_credential_stops_without_entering_network_retry(self):
+        settings = mock.Mock()
+        command = ['/bin/launchctl', 'asuser', '501', '/helper', '--read-quiet']
+        with mock.patch.object(runner.Path, 'read_text', return_value='{"servercert":"test"}'), \
+             mock.patch.object(runner.os, 'geteuid', return_value=0), \
+             mock.patch.object(runner.signal, 'signal'), \
+             mock.patch.object(runner, 'acquire_lock', return_value=mock.Mock()), \
+             mock.patch.object(runner, 'load_profile', return_value=settings), \
+             mock.patch.object(runner, 'command'), \
+             mock.patch.object(runner, 'credential_run_command', return_value=command), \
+             mock.patch.object(runner, 'write_status') as status, \
+             mock.patch.object(runner.subprocess, 'run',
+                               side_effect=subprocess.CalledProcessError(1, command)) as read, \
+             mock.patch.object(runner.subprocess, 'Popen') as spawn:
+            self.assertEqual(runner.run(), 0)
+        read.assert_called_once()
+        spawn.assert_not_called()
+        status.assert_called_with('stopped', 'credential_unavailable')
+
     def test_run_failure_policy(self):
         profile = {'VpnType': 0, 'Server': 'vpn.example.test', 'ServerPort': 443, 'User': 'person'}
         for output, expected in [(b'Connection timed out\n', 1),
@@ -191,7 +210,7 @@ class Checks(unittest.TestCase):
                          mock.patch.object(runner.os, 'read', wraps=runner.os.read) as read, \
                          mock.patch.object(runner, 'write_status') as status, \
                          mock.patch.object(runner, 'credential_run_command',
-                                           return_value=['/bin/launchctl', 'asuser', '501', '/helper', '--read']) as credential_command, \
+                                           return_value=['/bin/launchctl', 'asuser', '501', '/helper', '--read-quiet']) as credential_command, \
                          mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(stdout=b'secret')), \
                          mock.patch.object(runner.subprocess, 'Popen', side_effect=[child, awake]) as spawn:
                         if output == b'__signal__':
